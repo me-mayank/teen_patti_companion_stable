@@ -26,7 +26,7 @@ export function createTableSync({ loadGame, loadRound, onState, onError, onLoade
     running = Promise.resolve().then(async () => {
       discardCovered();
       if (!pending || disposed || paused || !visible) return;
-      const { full } = pending;
+      const { full, change } = pending;
       pending = null;
       const request = version;
       try {
@@ -44,14 +44,18 @@ export function createTableSync({ loadGame, loadRound, onState, onError, onLoade
         } else nextRound = await loadRound();
         if (disposed || paused || !visible || request !== version) return;
         game = nextGame;
-        // A delayed replica/cache response cannot roll back a newer confirmed round.
-        if (!olderThan(nextRound, round)) round = nextRound;
+        // A delayed or empty read cannot undo a deal or a confirmed turn.
+        if (nextRound && !olderThan(nextRound, round)) round = nextRound;
         onState(full ? { game, round } : { round });
         onError(null);
       } catch (error) {
         if (!disposed && !paused && visible && request === version) onError(error);
       } finally {
-        if (!disposed && !paused && visible && request === version) onLoaded();
+        if (!disposed && !paused && visible && request === version) {
+          // Retry a missed revision once. This unversioned read cannot retry itself.
+          if (!pending && hasRevision(change) && !coveredBy(change, round)) queue(full);
+          onLoaded();
+        }
       }
     }).finally(() => { running = null; run(); });
     return running;

@@ -670,7 +670,7 @@ test('legacy physical-card show stays usable, but only the host can select its w
   expect((await post(`/rounds/${legacy._id}/show/result`,1,{winnerUserId:String(players[1]._id)})).status).toBe(403);
   expect((await post(`/rounds/${legacy._id}/show/result`,0,{winnerUserId:String(players[1]._id)})).body.status).toBe('COMPLETED');
 });
-test('socket connections authenticate players, reject unauthorized rooms and send no hands', async () => {
+test('every seated player receives committed turns, while private hands stay out of room events', async () => {
   const { Server } = require('socket.io');
   const { io: client } = require('socket.io-client');
   const server = require('node:http').createServer(app);
@@ -685,16 +685,41 @@ test('socket connections authenticate players, reject unauthorized rooms and sen
   });
   try {
     await expect(connect('invalid')).rejects.toThrow('Sign in');
-    const member = await connect(tokens[0]);
+    const members = await Promise.all(tokens.slice(0, 3).map(connect));
     const stranger = await connect(tokens[3]);
-    const join = socket => new Promise(resolve=>socket.emit('joinGame',String(game._id),resolve));
-    expect(await join(member)).toEqual({ok:true});
+    const join = socket => socket.timeout(3000).emitWithAck('joinGame', String(game._id));
+    for (const member of members) expect(await join(member)).toEqual({ ok: true });
     expect((await join(stranger)).ok).toBe(false);
-    const update = new Promise(resolve=>member.once('round:update',resolve));
-    await deal();
-    const payload = await update;
-    expect(Object.keys(payload)).toEqual(['gameId', 'roundId', 'roundNumber', 'revision']);
-    expect(payload.gameId).toBe(String(game._id));
+
+    // Each player fetches their own view as soon as the room announces a turn.
+    async function checkTurn(action, turn, pot) {
+      const updates = members.map((socket, player) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Missing turn for player ' + player)), 3000);
+        socket.once('round:update', async payload => {
+          clearTimeout(timer);
+          try {
+            const { body } = await get(`/games/${game._id}/rounds/current`, player).expect(200);
+            resolve({ payload, body });
+          } catch (error) { reject(error); }
+        });
+      }));
+      const [result, ...views] = await Promise.all([action(), ...updates]);
+      for (const [player, { payload, body }] of views.entries()) {
+        expect(payload).toEqual({ gameId: String(game._id), roundId: result._id, roundNumber: 1, revision: result.revision });
+        expect(body).toMatchObject({ _id: result._id, revision: result.revision, currentTurnIndex: turn, potAmount: pot, status: result.status });
+        expect(body.players.map(p => p.status)).toEqual(result.players.map(p => p.status));
+        expect(body.players.map(p => Boolean(p.cards))).toEqual([player === 0 && body.players[0].seenCards, false, false]);
+      }
+      return result;
+    }
+    const round = await checkTurn(deal, 0, 30);
+    const play = (path, player) => () => post(`/rounds/${round._id}/${path}`, player).expect(200).then(res => res.body);
+    await checkTurn(play('see-cards', 0), 0, 30);
+    await checkTurn(play('bet', 0), 1, 50);
+    await checkTurn(play('bet-twice', 1), 2, 70);
+    await checkTurn(play('pack', 2), 0, 70);
+    const finished = await checkTurn(play('pack', 0), 0, 70);
+    expect(finished.status).toBe('COMPLETED');
   } finally {
     sockets.forEach(socket=>socket.disconnect());
     await new Promise(resolve=>io.close(resolve));
