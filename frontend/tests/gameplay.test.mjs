@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { rolldown } from 'rolldown';
+import { socketOrigin } from '../src/shared/api/endpoints.js';
 import { createTableSync } from '../src/features/rounds/tableSync.js';
 import { createRefreshScheduler } from '../src/shared/hooks/refreshScheduler.js';
 
@@ -33,7 +34,7 @@ const initialRound = { _id: 'round', status: 'ACTIVE', roundNumber: 1, currentTu
 
 // Run the real component with deterministic hooks, HTTP promises and socket events.
 // No database or wall-clock timing is needed to count network waits before an update.
-function board() {
+function board(clock = fakeClock()) {
   let cursor = 0, effects = [], tree;
   const hooks = [], cleanups = [], calls = [], listeners = new Map();
   const getters = { game: () => Promise.resolve(game), round: () => Promise.resolve(initialRound) };
@@ -86,7 +87,7 @@ function board() {
     './components/PlayingCard': { __esModule: true, default: 'PlayingCard', CardHand: 'CardHand', CardArtworkPreload: 'CardArtworkPreload', rankLabel: String },
     './table.css': {},
     './tableSync': { createTableSync },
-    '../../shared/hooks/refreshScheduler': { createRefreshScheduler: options => createRefreshScheduler({ ...options, setTimer: () => 1, clearTimer() {}, document: undefined }) },
+    '../../shared/hooks/refreshScheduler': { createRefreshScheduler: options => createRefreshScheduler({ ...options, setTimer: clock.setTimer, clearTimer: clock.clearTimer, document: clock.page }) },
   };
   const module = { exports: {} };
   const context = vm.createContext({ module, exports: module.exports, require: name => {
@@ -551,4 +552,64 @@ test('Show uses twice chaal for blind and seen players, checks its own fee and r
       assert.equal(show.props.disabled, potRemaining !== 25);
     }
   }
+});
+
+test('repeated socket connection errors cannot postpone the next turn indefinitely', async () => {
+  const clock = fakeClock(), table = board(clock);
+  table.render(); await tick(); table.render();
+  table.emit('connect'); await tick();
+  table.emit('disconnect');
+  table.calls.length = 0;
+  table.getters.round = async () => ({ ...initialRound, currentTurnIndex: 1, potAmount: 30 });
+  for (let i = 0; i < 4; i++) {
+    table.emit('connect_error');
+    await clock.advance(500);
+  }
+  table.render();
+  assert.deepEqual(table.calls, ['game', 'round']);
+  assert.equal(table.find('PotArea').props.potAmount, 30);
+  assert.equal(table.find('ActionPanel').props.isMyTurn, false);
+  table.cleanup();
+  assert.equal(clock.timers.size, 0);
+});
+
+test('a missed notification is repaired even if the room still appears live', async () => {
+  const clock = fakeClock(), table = board(clock);
+  table.render(); await tick();
+  table.emit('connect'); await tick();
+  table.calls.length = 0;
+  table.getters.round = async () => ({ ...initialRound, currentTurnIndex: 1, potAmount: 40 });
+  await clock.advance(9999);
+  assert.deepEqual(table.calls, []);
+  await clock.advance(1); table.render();
+  assert.equal(table.find('PotArea').props.potAmount, 40);
+  assert.equal(table.find('ActionPanel').props.isMyTurn, false);
+  table.cleanup();
+});
+
+test('a failed or stale peer turn read retries once without another socket event', async () => {
+  for (const firstRead of [async () => { throw new Error('offline'); }, async () => ({ ...initialRound, revision: 1 }), async () => null]) {
+    const table = board();
+    table.getters.round = async () => ({ ...initialRound, revision: 1, currentTurnIndex: 1 });
+    table.render(); await tick(); table.render();
+    assert.equal(table.find('ActionPanel').props.isMyTurn, false);
+    table.calls.length = 0;
+    let reads = 0;
+    table.getters.round = async () => ++reads === 1 ? firstRead() : { ...initialRound, revision: 2, potAmount: 30 };
+    table.emit('round:update', { gameId: 'table', roundId: 'round', roundNumber: 1, revision: 2 });
+    await tick(); table.render();
+    assert.deepEqual(table.calls, ['round', 'round']);
+    assert.equal(table.find('PotArea').props.potAmount, 30);
+    assert.equal(table.find('ActionPanel').props.isMyTurn, true);
+    table.cleanup();
+  }
+});
+
+test('live updates use the API origin unless a socket server is specified', () => {
+  const page = 'https://game.example.com/games/table/board';
+  const env = { VITE_API_BASE_URL: 'https://backend.example.com/api/' };
+  assert.equal(socketOrigin(env, page), 'https://backend.example.com');
+  assert.equal(socketOrigin({ VITE_API_BASE_URL: '/api' }, page), 'https://game.example.com');
+  assert.equal(socketOrigin({ ...env, VITE_SOCKET_URL: 'https://live.example.com' }, page), 'https://live.example.com');
+  assert.equal(socketOrigin({}, page), 'http://localhost:5000');
 });

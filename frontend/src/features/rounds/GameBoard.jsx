@@ -59,7 +59,10 @@ export default function GameBoard() {
       onLoaded: () => setLoading(false),
     });
     tableSync.current = sync;
-    const polling = createRefreshScheduler({ refresh: fetchGameState, isConnected: () => live.current, onVisibility: sync.setVisible });
+    const polling = createRefreshScheduler({
+      refresh: fetchGameState, isConnected: () => live.current, onVisibility: sync.setVisible,
+      connectedMs: 10000, disconnectedMs: 2000,
+    });
     scheduler.current = polling;
     busy.current = false; setProcessing(false);
     setLoading(true); setGame(null); setRound(null); fetchGameState();

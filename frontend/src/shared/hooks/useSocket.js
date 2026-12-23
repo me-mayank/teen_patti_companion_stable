@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react';
 import { io } from 'socket.io-client';
+import { socketOrigin } from '../api/endpoints';
 
 export const useSocket = () => {
   const [socket, setSocket] = useState(null);
 
   useEffect(() => {
-    const socketInstance = io(import.meta.env.VITE_SOCKET_URL || 'http://localhost:5000', { auth: { token: localStorage.getItem('token') } });
-    
+    const socketInstance = io(socketOrigin(import.meta.env, window.location.href), {
+      auth: { token: localStorage.getItem('token') },
+      tryAllTransports: true,
+    });
+
     setSocket(socketInstance);
 
     return () => {
